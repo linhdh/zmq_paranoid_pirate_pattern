@@ -4,178 +4,81 @@
 
 #include "ppqueue.h"
 
-//  .split worker class structure
-//  Here we define the worker class; a structure and a set of functions that
-//  act as constructor, destructor, and methods on worker objects:
-
-typedef struct {
-    zframe_t *identity;         //  Identity of worker
-    char *id_string;            //  Printable identity
-    int64_t expiry;             //  Expires at this time
-} worker_t;
-
-//  Construct new worker
-static worker_t *
-s_worker_new (zframe_t *identity)
+int main (void)
 {
-    auto *self = static_cast<worker_t *>(zmalloc(sizeof (worker_t)));
-    self->identity = identity;
-    self->id_string = zframe_strhex (identity);
-    self->expiry = zclock_time ()
-                 + HEARTBEAT_INTERVAL * HEARTBEAT_LIVENESS;
-    return self;
-}
+    s_version_assert (4, 0);
 
-//  Destroy specified worker object, including identity frame.
-static void
-s_worker_destroy (worker_t **self_p)
-{
-    assert (self_p);
-    if (*self_p) {
-        worker_t *self = *self_p;
-        zframe_destroy (&self->identity);
-        free (self->id_string);
-        free (self);
-        *self_p = nullptr;
-    }
-}
+    //  Prepare our context and sockets
+    zmq::context_t context(1);
+    zmq::socket_t frontend(context, ZMQ_ROUTER);
+    zmq::socket_t backend (context, ZMQ_ROUTER);
+    frontend.bind("tcp://*:5555");    //  For clients
+    backend.bind ("tcp://*:5556");    //  For workers
 
-//  .split worker ready method
-//  The ready method puts a worker to the end of the ready list:
-
-static void
-s_worker_ready (worker_t *self, zlist_t *workers)
-{
-    auto *worker = static_cast<worker_t *>(zlist_first(workers));
-    while (worker) {
-        if (streq (self->id_string, worker->id_string)) {
-            zlist_remove (workers, worker);
-            s_worker_destroy (&worker);
-            break;
-        }
-        worker = static_cast<worker_t *>(zlist_next(workers));
-    }
-    zlist_append (workers, self);
-}
-
-//  .split get next available worker
-//  The next method returns the next available worker identity:
-
-static zframe_t *
-s_workers_next (zlist_t *workers)
-{
-    auto *worker = static_cast<worker_t *>(zlist_pop (workers));
-    assert (worker);
-    zframe_t *frame = worker->identity;
-    worker->identity = nullptr;
-    s_worker_destroy (&worker);
-    return frame;
-}
-
-//  .split purge expired workers
-//  The purge method looks for and kills expired workers. We hold workers
-//  from oldest to most recent, so we stop at the first alive worker:
-
-static void
-s_workers_purge (zlist_t *workers)
-{
-    auto *worker = static_cast<worker_t *>(zlist_first(workers));
-    while (worker) {
-        if (zclock_time () < worker->expiry)
-            break;              //  Worker is alive, we're done here
-
-        zlist_remove (workers, worker);
-        s_worker_destroy (&worker);
-        worker = static_cast<worker_t *>(zlist_first(workers));
-    }
-}
-
-//  .split main task
-//  The main task is a load-balancer with heartbeating on workers so we
-//  can detect crashed or blocked worker tasks:
-
-int main ()
-{
-    zsock_t *frontend = zsock_new (ZMQ_ROUTER);
-    zsock_t *backend = zsock_new (ZMQ_ROUTER);
-    zsock_bind (frontend, "tcp://*:5555");    //  For clients
-    zsock_bind (backend,  "tcp://*:5556");    //  For workers
-
-    //  List of available workers
-    zlist_t *workers = zlist_new ();
+    //  Queue of available workers
+    std::vector<worker_t> queue;
 
     //  Send out heartbeats at regular intervals
-    uint64_t heartbeat_at = zclock_time () + HEARTBEAT_INTERVAL;
+    int64_t heartbeat_at = s_clock () + HEARTBEAT_INTERVAL;
 
-    while (true) {
-        zmq_pollitem_t items [] = {
-            { backend,  0, ZMQ_POLLIN, 0 },
+    while (1) {
+        zmq::pollitem_t items [] = {
+            { backend, 0, ZMQ_POLLIN, 0 },
             { frontend, 0, ZMQ_POLLIN, 0 }
         };
         //  Poll frontend only if we have available workers
-        const int rc = zmq_poll (items, zlist_size (workers) ? 2 : 1,
-            HEARTBEAT_INTERVAL * ZMQ_POLL_MSEC);
-        if (rc == -1)
-            break;              //  Interrupted
+        if (queue.size()) {
+            zmq::poll (items, 2, HEARTBEAT_INTERVAL);
+        } else {
+            zmq::poll (items, 1, HEARTBEAT_INTERVAL);
+        }
 
         //  Handle worker activity on backend
         if (items [0].revents & ZMQ_POLLIN) {
-            //  Use worker identity for load-balancing
-            zmsg_t *msg = zmsg_recv (backend);
-            if (!msg)
-                break;          //  Interrupted
+            zmsg msg (backend);
+            std::string identity(msg.unwrap ());
 
-            //  Any sign of life from worker means it's ready
-            zframe_t *identity = zmsg_unwrap (msg);
-            worker_t *worker = s_worker_new (identity);
-            s_worker_ready (worker, workers);
-
-            //  Validate control message, or return reply to client
-            if (zmsg_size (msg) == 1) {
-                zframe_t *frame = zmsg_first (msg);
-                if (memcmp (zframe_data (frame), PPP_READY, 1)
-                &&  memcmp (zframe_data (frame), PPP_HEARTBEAT, 1)) {
-                    printf ("E: invalid message from worker");
-                    zmsg_dump (msg);
+            //  Return reply to client if it's not a control message
+            if (msg.parts () == 1) {
+                if (strcmp (msg.address (), "READY") == 0) {
+                    s_worker_delete (queue, identity);
+                    s_worker_append (queue, identity);
                 }
-                zmsg_destroy (&msg);
+                else {
+                   if (strcmp (msg.address (), "HEARTBEAT") == 0) {
+                       s_worker_refresh (queue, identity);
+                   } else {
+                       std::cout << "E: invalid message from " << identity << std::endl;
+                       msg.dump ();
+                   }
+                }
             }
-            else
-                zmsg_send (&msg, frontend);
+            else {
+                msg.send (frontend);
+                s_worker_append (queue, identity);
+            }
         }
         if (items [1].revents & ZMQ_POLLIN) {
             //  Now get next client request, route to next worker
-            zmsg_t *msg = zmsg_recv (frontend);
-            if (!msg)
-                break;          //  Interrupted
-            zframe_t *identity = s_workers_next (workers);
-            zmsg_prepend (msg, &identity);
-            zmsg_send (&msg, backend);
+            zmsg msg (frontend);
+            std::string identity = std::string(s_worker_dequeue (queue));
+            msg.push_front((char*)identity.c_str());
+            msg.send (backend);
         }
-        //  .split handle heartbeating
-        //  We handle heartbeating after any socket activity. First, we send
-        //  heartbeats to any idle workers if it's time. Then, we purge any
-        //  dead workers:
-        if (zclock_time () >= heartbeat_at) {
-            auto *worker = static_cast<worker_t *>(zlist_first(workers));
-            while (worker) {
-                zframe_send (&worker->identity, backend,
-                             ZFRAME_REUSE + ZFRAME_MORE);
-                zframe_t *frame = zframe_new (PPP_HEARTBEAT, 1);
-                zframe_send (&frame, backend, 0);
-                worker = static_cast<worker_t *>(zlist_next(workers));
+
+        //  Send heartbeats to idle workers if it's time
+        if (s_clock () > heartbeat_at) {
+            for (std::vector<worker_t>::iterator it = queue.begin(); it < queue.end(); it++) {
+                zmsg msg ("HEARTBEAT");
+                msg.wrap (it->identity.c_str(), NULL);
+                msg.send (backend);
             }
-            heartbeat_at = zclock_time () + HEARTBEAT_INTERVAL;
+            heartbeat_at = s_clock () + HEARTBEAT_INTERVAL;
         }
-        s_workers_purge (workers);
+        s_queue_purge(queue);
     }
-    //  When we're done, clean up properly
-    while (zlist_size (workers)) {
-        auto *worker = static_cast<worker_t *>(zlist_pop(workers));
-        s_worker_destroy (&worker);
-    }
-    zlist_destroy (&workers);
-    zsock_destroy (&frontend);
-    zsock_destroy (&backend);
+    //  We never exit the main loop
+    //  But pretend to do the right shutdown anyhow
+    queue.clear();
     return 0;
 }

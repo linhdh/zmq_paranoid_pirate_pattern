@@ -11,10 +11,12 @@ else()
     message(FATAL_ERROR "CZMQ library not found!")
 endif()
 
-add_executable(ppqueue ppqueue.cpp ppqueue.h)
+add_executable(ppqueue ppqueue.cpp ppqueue.h
+        zmsg.h)
 target_link_libraries(ppqueue ${LIB_CZMQ} zmq)
 
-add_executable(ppworker ppworker.cpp ppworker.h)
+add_executable(ppworker ppworker.cpp ppworker.h
+        zmsg.h)
 target_link_libraries(ppworker ${LIB_CZMQ} zmq)
 
 add_executable(lpclient lpclient.h lpclient.cpp zhelpers.h)
